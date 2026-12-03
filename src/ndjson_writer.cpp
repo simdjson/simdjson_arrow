@@ -56,7 +56,7 @@ class output {
   void append_bool(bool b) { append_raw(b ? std::string_view("true") : std::string_view("false")); }
   void append_uint(uint64_t x) {
     char* p = reserve(20);
-    size_ = simdjson::internal::write_uint_jeaiii(p, x) - data_;
+    size_ = simdjson::internal::write_uint(p, x) - data_;
   }
   void append_int(int64_t x) {
     char* p = reserve(20);
@@ -64,7 +64,7 @@ class output {
     *p = '-';
     p += negative;
     const uint64_t magnitude = negative ? 0 - static_cast<uint64_t>(x) : static_cast<uint64_t>(x);
-    size_ = simdjson::internal::write_uint_jeaiii(p, magnitude) - data_;
+    size_ = simdjson::internal::write_uint(p, magnitude) - data_;
   }
   // x must be finite. We write the shortest representation that gives back x,
   // with a decimal point or an exponent (1.0, not 1), so that the number reads

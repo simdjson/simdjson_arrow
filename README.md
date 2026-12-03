@@ -42,7 +42,7 @@ The simplest way: take two files from a
 [release](https://github.com/simdjson/simdjson_arrow/releases), `simdjson_arrow.h`
 and `simdjson_arrow.cpp` (or `singleheader.zip`, which holds both), and the two
 files of a [simdjson release](https://github.com/simdjson/simdjson/releases)
-(5.0.7 or later), `simdjson.h` and `simdjson.cpp`. Put the four files in one
+(5.3.0 or later), `simdjson.h` and `simdjson.cpp`. Put the four files in one
 directory, include `simdjson_arrow.h`, and compile the two source files with
 yours, as C++17:
 
@@ -368,7 +368,7 @@ cmake --build build
 ctest --test-dir build    # the C++ tests and the example
 ```
 
-CMake downloads simdjson 5.1.1. Options: `SIMDJSON_ARROW_TESTS`,
+CMake downloads simdjson 5.3.0. Options: `SIMDJSON_ARROW_TESTS`,
 `SIMDJSON_ARROW_BENCHMARKS` and `SIMDJSON_ARROW_EXAMPLES` (on by default), and
 `SIMDJSON_ARROW_ARROW_CPP` (off), which builds `examples/arrow_cpp.cpp` and
 `benchmarks/bench_arrow_cpp.cpp` against an installed Arrow C++ (with
