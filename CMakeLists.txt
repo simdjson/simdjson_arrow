@@ -18,7 +18,7 @@ option(SIMDJSON_ARROW_ARROW_CPP "Build the example and the benchmark that use Ar
 
 include(FetchContent)
 FetchContent_Declare(simdjson
-  URL https://github.com/simdjson/simdjson/archive/refs/tags/v5.1.1.tar.gz
+  URL https://github.com/simdjson/simdjson/archive/refs/tags/v5.3.0.tar.gz
   DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 set(SIMDJSON_DEVELOPER_MODE OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(simdjson)
