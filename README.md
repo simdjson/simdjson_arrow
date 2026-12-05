@@ -219,6 +219,41 @@ pointer and a length: we read the input in place, in blocks cut at line ends,
 and copy only the blocks that end near its end. A `simdjson::padded_string`
 (from `padded_string::load`) has the padding.
 
+### Input in blocks
+
+When the input comes in pieces that are made as they are read, such as the
+frames of a compressed file, it need never be whole in memory. Describe it as
+`ndjson_blocks`: a number of blocks, and a function that gives block `i` to
+worker `w`. Each of up to `options.threads` threads takes the next block, asks
+for it, and reads it into batches of about `block_size` bytes (a batch never
+spans two blocks), while the other threads do the same.
+
+```cpp
+std::vector<std::string> buffers(threads);  // one per worker, reused
+simdjson_arrow::ndjson_blocks blocks;
+blocks.count = frames.size();
+blocks.get = [&](size_t worker, size_t i, simdjson::padded_string_view* out) {
+  std::string& b = buffers[worker];
+  decompress(frames[i], &b);                // your code
+  size_t size = b.size();
+  b.resize(size + simdjson::SIMDJSON_PADDING);
+  *out = simdjson::padded_string_view(b.data(), size, b.size());
+  return simdjson_arrow::status{};          // or an error, which stops the reading
+};
+simdjson_arrow::field schema;
+std::vector<ArrowArray> batches;
+simdjson_arrow::ndjson_options options;
+options.threads = threads;
+simdjson_arrow::status s = simdjson_arrow::read_ndjson(blocks, &schema, &batches, options);
+```
+
+Each block must hold whole records, after those of the block before it. The
+view of a block must stay valid until its worker asks for another block: a
+worker may reuse one buffer. When we infer the schema, each block infers its
+own; we merge them, then convert each batch to the merged schema without
+reading it again. There is no second reading in one thread: an error is that of
+the first block that fails, and names the block and the row in the block.
+
 ## Writing JSON
 
 ```cpp
