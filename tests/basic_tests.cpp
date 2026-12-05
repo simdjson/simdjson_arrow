@@ -50,6 +50,7 @@ static std::string read_error(const field& schema, const std::string& json,
 
 static void release(std::vector<ArrowArray>& batches) {
   for (ArrowArray& b : batches) b.release(&b);
+  batches.clear();
 }
 
 static bool is_valid(const ArrowArray* a, int64_t i) {
@@ -676,7 +677,205 @@ static void test_write_dates() {
         "{\"a\":\"1969-12-31\",\"b\":\"1969-12-31\"}\n");
 }
 
+static bool same_schema(const field& x, const field& y) {
+  if (x.name != y.name || x.type != y.type || x.children.size() != y.children.size()) return false;
+  for (size_t i = 0; i < x.children.size(); i++) {
+    if (!same_schema(x.children[i], y.children[i])) return false;
+  }
+  return true;
+}
+
+// Writes the batches as newline-delimited JSON.
+static std::string write_batches(const field& schema, std::vector<ArrowArray>& batches) {
+  ArrowSchema exported;
+  CHECK(export_schema(schema, &exported).ok());
+  ndjson_writer writer;
+  std::vector<const ArrowArray*> pointers;
+  for (ArrowArray& b : batches) pointers.push_back(&b);
+  CHECK(writer.write(&exported, pointers.data(), pointers.size()).ok());
+  exported.release(&exported);
+  return std::string(writer.view());
+}
+
+// Blocks of lines, which each worker copies into its own buffer (allocated to
+// the size of the block and its padding, for AddressSanitizer), as it would
+// decompress them.
+struct line_blocks {
+  std::vector<std::string> parts;
+  std::vector<std::unique_ptr<char[]>> buffers;
+  std::unique_ptr<std::atomic<int>[]> busy;
+  size_t threads;
+  std::atomic<int> misuse{0};
+  line_blocks(const std::string& json, size_t lines, size_t threads)
+      : buffers(threads), busy(new std::atomic<int>[threads]), threads(threads) {
+    for (size_t t = 0; t < threads; t++) busy[t] = 0;
+    size_t pos = 0, n = 0, start = 0;
+    while (pos < json.size()) {
+      size_t end = json.find('\n', pos);
+      pos = end == std::string::npos ? json.size() : end + 1;
+      if (++n == lines || pos == json.size()) {
+        parts.push_back(json.substr(start, pos - start));
+        start = pos;
+        n = 0;
+      }
+    }
+  }
+  ndjson_blocks blocks() {
+    ndjson_blocks b;
+    b.count = parts.size();
+    b.get = [this](size_t worker, size_t i, simdjson::padded_string_view* out) -> status {
+      if (worker >= threads || busy[worker]++ != 0) misuse++;
+      const std::string& part = parts[i];
+      buffers[worker].reset(new char[part.size() + simdjson::SIMDJSON_PADDING]);
+      std::memcpy(buffers[worker].get(), part.data(), part.size());
+      *out = simdjson::padded_string_view(buffers[worker].get(), part.size(),
+                                          part.size() + simdjson::SIMDJSON_PADDING);
+      busy[worker]--;
+      if (part.find("\"fail\"") != std::string::npos) return status{"cannot get block"};
+      return status{};
+    };
+    return b;
+  }
+};
+
+// Reads blocks, and checks that we get the same table as from the whole input.
+static void test_blocks() {
+  std::string json;
+  for (int i = 0; i < 20000; i++) {
+    json += "{\"i\":" + std::to_string(i);
+    if (i % 3 == 0) json += ",\"d\":" + std::to_string(i) + (i % 2 ? ".5" : "");
+    if (i % 5 == 0) json += ",\"o\":{\"s\":\"x" + std::to_string(i) + "\",\"l\":[null," + std::to_string(i) + "]}";
+    if (i > 15000) json += ",\"late\":true";
+    if (i == 17) json += ",\"once\":null";
+    json += "}\n";
+  }
+  simdjson::padded_string padded(json);
+  field whole;
+  std::vector<ArrowArray> batches;
+  CHECK(read_ndjson(padded, &whole, &batches).ok());
+  const std::string reference = write_batches(whole, batches);
+  release(batches);
+  for (size_t threads : {1, 2, 7, 32}) {
+    for (size_t lines : {1, 100, 3000, 50000}) {
+      ndjson_options options;
+      options.threads = threads;
+      line_blocks source(json, lines, threads);
+      field schema;
+      status s = read_ndjson(source.blocks(), &schema, &batches, options);
+      CHECK(s.ok());
+      CHECK(source.misuse == 0);
+      CHECK(batches.size() >= source.parts.size());  // and more when blocks are large
+      CHECK(schema.children.size() == whole.children.size());
+      CHECK(write_batches(schema, batches) == reference);
+      release(batches);
+      // With the schema given.
+      s = read_ndjson(whole, source.blocks(), &batches, options);
+      CHECK(s.ok());
+      CHECK(write_batches(whole, batches) == reference);
+      release(batches);
+    }
+  }
+  // Blocks whose schemas differ: null becomes a struct or a list, int64
+  // becomes float64, fields absent from a block are nulls, in order.
+  {
+    const std::string mixed =
+        "{\"x\":null,\"l\":[null],\"s\":null,\"n\":1}\n"
+        "{\"l\":[],\"n\":null}\n"
+        "{\"x\":{\"a\":1},\"l\":[1],\"s\":{\"b\":[1]}}\n"
+        "{\"s\":{\"c\":\"z\",\"b\":null},\"x\":{\"c\":true,\"a\":2.5}}\n"
+        "{\"n\":2,\"x\":null,\"l\":null}\n"
+        "{\"s\":{\"b\":[null,2.5]},\"n\":3.5,\"x\":{\"a\":3}}\n";
+    simdjson::padded_string pmixed(mixed);
+    field expected;
+    CHECK(read_ndjson(pmixed, &expected, &batches).ok());
+    const std::string ref = write_batches(expected, batches);
+    release(batches);
+    for (size_t lines : {1, 2, 3}) {
+      for (size_t threads : {1, 3}) {
+        ndjson_options options;
+        options.threads = threads;
+        line_blocks source(mixed, lines, threads);
+        field schema;
+        CHECK(read_ndjson(source.blocks(), &schema, &batches, options).ok());
+        CHECK(same_schema(schema, expected));
+        CHECK(write_batches(schema, batches) == ref);
+        release(batches);
+      }
+    }
+    CHECK(ref.find("\"x\":{\"a\":1.0,\"c\":null}") != std::string::npos);
+  }
+  // A record larger than block_size (and than simdjson's smallest window).
+  {
+    const std::string big_record = "{\"a\":1}\n{\"s\":\"" + std::string(3 << 20, 'x') + "\"}\n{\"a\":2}\n";
+    for (size_t threads : {1, 2}) {
+      ndjson_options options;
+      options.threads = threads;
+      options.block_size = 4096;
+      line_blocks source(big_record, 3, threads);
+      field schema;
+      CHECK(read_ndjson(source.blocks(), &schema, &batches, options).ok());
+      int64_t rows = 0;
+      for (ArrowArray& b : batches) rows += b.length;
+      CHECK(rows == 3);
+      release(batches);
+      line_blocks broken(big_record + "{\"a\":tru}\n", 4, threads);
+      status s = read_ndjson(broken.blocks(), &schema, &batches, options);
+      CHECK(contains(s.message, "(block 0, row 3, field /a)"));
+    }
+  }
+  // Large blocks are cut into batches of about block_size bytes.
+  {
+    ndjson_options options;
+    options.threads = 4;
+    options.block_size = 4096;
+    line_blocks source(json, 5000, 4);
+    field schema;
+    CHECK(read_ndjson(source.blocks(), &schema, &batches, options).ok());
+    CHECK(batches.size() > 4 * source.parts.size());
+    CHECK(write_batches(schema, batches) == reference);
+    release(batches);
+  }
+  // No blocks: no batches, and an empty schema.
+  {
+    ndjson_blocks none;
+    field schema;
+    CHECK(read_ndjson(none, &schema, &batches).ok());
+    CHECK(batches.empty() && schema.type == type::struct_ && schema.children.empty());
+  }
+  // Errors name the first block that fails, and the row in it.
+  const std::string bad = "{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n{\"a\":tru}\n{\"a\":5}\n{\"a\":[]}\n";
+  const std::string conflict = "{\"a\":1}\n{\"a\":2}\n{\"a\":\"x\"}\n";
+  const std::string spanning = "{\"a\":1}\n{\"a\":\n2}\n";
+  const std::string get_fails = "{\"a\":1}\n{\"a\":2}\n{\"fail\":3}\n{\"a\":tru}\n";
+  for (size_t threads : {1, 4}) {
+    ndjson_options options;
+    options.threads = threads;
+    field schema;
+    line_blocks b1(bad, 2, threads);
+    status s = read_ndjson(b1.blocks(), &schema, &batches, options);
+    CHECK(!s.ok() && batches.empty());
+    CHECK(contains(s.message, "(block 1, row 1, field /a)"));
+    line_blocks b2(conflict, 1, threads);
+    s = read_ndjson(b2.blocks(), &schema, &batches, options);
+    CHECK(!s.ok() && batches.empty());
+    CHECK(contains(s.message, "the field /a has values of type int64 and of type "));
+    // Given the schema, the error is that of the block.
+    s = read_ndjson(make_schema({make_field("a", type::int64)}), b2.blocks(), &batches, options);
+    CHECK(!s.ok() && batches.empty());
+    CHECK(contains(s.message, "block 2, row 0, field /a"));
+    line_blocks b3(spanning, 1, threads);
+    s = read_ndjson(b3.blocks(), &schema, &batches, options);
+    CHECK(!s.ok() && batches.empty());
+    CHECK(contains(s.message, "block 1"));
+    line_blocks b4(get_fails, 1, threads);
+    s = read_ndjson(b4.blocks(), &schema, &batches, options);
+    CHECK(!s.ok() && batches.empty());
+    CHECK(s.message == "cannot get block");
+  }
+}
+
 int main() {
+  test_blocks();
   test_timestamp_parse();
   test_timestamp_format();
   test_timestamps();

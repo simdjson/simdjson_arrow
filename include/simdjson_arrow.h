@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -182,6 +183,35 @@ status read_ndjson(const field& schema, const char* json, size_t length,
                    std::vector<ArrowArray>* batches, const ndjson_options& options = {});
 status read_ndjson(const char* json, size_t length, field* schema,
                    std::vector<ArrowArray>* batches, const ndjson_options& options = {});
+
+// Newline-delimited JSON in blocks that are made as they are read: say, the
+// frames of a compressed file, which each thread decompresses and reads in
+// turn, so that the whole input never needs to be in memory. Block i holds
+// whole records (a record may not span two blocks), which come after the
+// records of block i - 1.
+struct ndjson_blocks {
+  // The number of blocks.
+  size_t count{0};
+  // Sets *block to the block number index, for the worker number worker, in
+  // [0, threads): a view after which SIMDJSON_PADDING bytes may be read. The
+  // view need only stay valid until the next call with the same worker, so
+  // that a worker may reuse one buffer. Calls with different workers come at
+  // the same time, from different threads; each block is asked for once.
+  // An error stops the reading, and is returned.
+  std::function<status(size_t worker, size_t index, simdjson::padded_string_view* block)> get;
+};
+
+// Reads the blocks into record batches, on up to options.threads threads:
+// each block is cut into batches of about options.block_size bytes, as by the
+// functions above, and a batch never spans two blocks. The schema is given,
+// or inferred as above. The batches are the same as from reading each block
+// alone, but for the inferred schema, which is that of all the blocks. There is no second reading in one thread: a record that
+// spans two blocks is an error, and an error names its block (the first
+// block that fails) and its row in the block, counted from 0.
+status read_ndjson(const field& schema, const ndjson_blocks& blocks,
+                   std::vector<ArrowArray>* batches, const ndjson_options& options = {});
+status read_ndjson(const ndjson_blocks& blocks, field* schema, std::vector<ArrowArray>* batches,
+                   const ndjson_options& options = {});
 
 // Makes an ArrowArrayStream out of a schema and record batches, which the
 // stream takes over.
