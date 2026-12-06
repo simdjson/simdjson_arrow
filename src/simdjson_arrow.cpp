@@ -11,6 +11,7 @@
 #include <cstring>
 #include <deque>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <string_view>
 #include <thread>
@@ -324,8 +325,9 @@ const char* type_word(type t) {
 
 // Merges the field from into the field into (the schemas of two batches):
 // null gives way to any type, int64 to float64, and the fields of structs are
-// united (in the order in which they appear).
-status merge(field& into, const field& from, const std::string& path) {
+// united (in the order in which they appear). trail holds the names of the
+// fields above (for the error message, which names the path).
+status merge(field& into, const field& from, std::vector<const std::string*>& trail) {
   if (from.type == type::null) return status{};
   if (into.type == type::null) {
     into.type = from.type;
@@ -338,20 +340,39 @@ status merge(field& into, const field& from, const std::string& path) {
       into.type = type::float64;
       return status{};
     }
+    std::string path;
+    for (const std::string* name : trail) path += "/" + *name;
     return status{"the field " + (path.empty() ? std::string("/") : path) + " has values of type " +
                   type_word(into.type) + " and of type " + type_word(from.type)};
   }
   if (into.type == type::list) {
-    return merge(into.children[0], from.children[0], path + "/[]");
+    static const std::string item = "[]";
+    trail.push_back(&item);
+    status s = merge(into.children[0], from.children[0], trail);
+    trail.pop_back();
+    return s;
   }
   if (into.type == type::struct_) {
-    for (const field& child : from.children) {
-      auto it = std::find_if(into.children.begin(), into.children.end(),
-                             [&](const field& f) { return f.name == child.name; });
-      if (it == into.children.end()) {
+    for (size_t k = 0; k < from.children.size(); k++) {
+      const field& child = from.children[k];
+      // Usually the fields come in the same order.
+      field* match = nullptr;
+      if (k < into.children.size() && into.children[k].name == child.name) {
+        match = &into.children[k];
+      } else {
+        for (field& f : into.children) {
+          if (f.name == child.name) {
+            match = &f;
+            break;
+          }
+        }
+      }
+      if (match == nullptr) {
         into.children.push_back(child);
       } else {
-        status s = merge(*it, child, path + "/" + child.name);
+        trail.push_back(&child.name);
+        status s = merge(*match, child, trail);
+        trail.pop_back();
         if (!s.ok()) return s;
       }
     }
@@ -458,6 +479,80 @@ void export_column(column& c, ArrowArray* out) {
   c.start();
 }
 
+// Whether two fields are the same (names, types, children).
+bool same_field(const field& x, const field& y) {
+  if (x.name != y.name || x.type != y.type || x.nullable != y.nullable || x.unit != y.unit ||
+      x.timezone != y.timezone || x.children.size() != y.children.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < x.children.size(); i++) {
+    if (!same_field(x.children[i], y.children[i])) return false;
+  }
+  return true;
+}
+
+// An array of length nulls, of the type of the field.
+void null_array(const field& f, int64_t length, ArrowArray* out) {
+  std::unique_ptr<column> c = column::make(f, nullptr);
+  c->pending = length;  // export_column writes them (and those of the children)
+  export_column(*c, out);
+}
+
+// Makes an exported batch (from export_column) of schema from follow the
+// schema to, which merges from with others: as conform does for a column.
+void conform_array(ArrowArray* a, const field& from, const field& to) {
+  if (from.type == type::null && to.type != type::null) {
+    ArrowArray fresh;
+    null_array(to, a->length, &fresh);
+    a->release(a);
+    *a = fresh;
+    return;
+  }
+  auto* holder = static_cast<array_holder*>(a->private_data);
+  if (from.type == type::int64 && to.type == type::float64) {
+    auto* p = static_cast<uint8_t*>(const_cast<void*>(a->buffers[1]));
+    for (int64_t i = 0; i < a->length; i++) {
+      int64_t x;
+      std::memcpy(&x, p + 8 * i, 8);
+      const double d = static_cast<double>(x);
+      std::memcpy(p + 8 * i, &d, 8);
+    }
+  } else if (to.type == type::list) {
+    conform_array(&holder->child_arrays[0], from.children[0], to.children[0]);
+  } else if (to.type == type::struct_) {
+    // The fields of to, in order: those of from (to has them all), and nulls.
+    std::vector<ArrowArray> kids(to.children.size());
+    for (ArrowArray& k : kids) k.release = nullptr;
+    try {
+      for (size_t j = 0; j < to.children.size(); j++) {
+        const field& child = to.children[j];
+        size_t k = 0;
+        while (k < from.children.size() && from.children[k].name != child.name) k++;
+        if (k < from.children.size()) {
+          kids[j] = holder->child_arrays[k];
+          holder->child_arrays[k].release = nullptr;
+          conform_array(&kids[j], from.children[k], child);
+        } else {
+          null_array(child, a->length, &kids[j]);
+        }
+      }
+    } catch (...) {
+      for (ArrowArray& k : kids) {
+        if (k.release != nullptr) k.release(&k);
+      }
+      throw;
+    }
+    for (ArrowArray& k : holder->child_arrays) {  // none left, as to has them all
+      if (k.release != nullptr) k.release(&k);
+    }
+    holder->child_arrays = std::move(kids);
+    holder->child_pointers.clear();
+    for (ArrowArray& k : holder->child_arrays) holder->child_pointers.push_back(&k);
+    a->n_children = static_cast<int64_t>(holder->child_arrays.size());
+    a->children = holder->child_pointers.empty() ? nullptr : holder->child_pointers.data();
+  }
+}
+
 const char* type_name(sj::json_type t) {
   switch (t) {
     case sj::json_type::array:
@@ -503,11 +598,84 @@ const char* expected_name(type t) {
 
 constexpr int kMaxDepth = 1024;
 
-// The records of a part of the input, read into columns (a batch).
+// The records of a part of the input, read into columns (a batch). The
+// thread that read it settles it at once, while it is in its cache: it
+// exports it (when the schema is given) or describes its schema (when we
+// infer it, the batch waits for the schema of all the pieces).
 struct piece {
-  size_t start{0};  // where the part begins in the input
+  size_t start{0};  // where the part begins in the input (or its block)
   std::unique_ptr<column> root;
+  size_t sub{0};    // the batches of a block, in order
+  bool described{false};
+  field schema;     // once described
+  ArrowArray array{};  // once exported (release is then set)
+
+  piece() = default;
+  piece(size_t start, std::unique_ptr<column> root, size_t sub = 0)
+      : start(start), root(std::move(root)), sub(sub) {}
+  piece(piece&& o) noexcept
+      : start(o.start),
+        root(std::move(o.root)),
+        sub(o.sub),
+        described(o.described),
+        schema(std::move(o.schema)),
+        array(o.array) {
+    o.array.release = nullptr;
+  }
+  piece& operator=(piece&& o) noexcept {
+    if (this != &o) {
+      drop();
+      start = o.start;
+      root = std::move(o.root);
+      sub = o.sub;
+      described = o.described;
+      schema = std::move(o.schema);
+      array = o.array;
+      o.array.release = nullptr;
+    }
+    return *this;
+  }
+  piece(const piece&) = delete;
+  piece& operator=(const piece&) = delete;
+  ~piece() { drop(); }
+
+  bool exported() const { return array.release != nullptr; }
+  // Exports the batch; with a null schema (we infer it), describes its
+  // schema first, and exports only when asked (the schema of the batch may
+  // then differ from that of the table: conform_array fixes it).
+  void settle(const field* given, bool export_inferred) {
+    if (given != nullptr) {
+      if (!exported()) {
+        export_column(*root, &array);
+        root.reset();  // the next batch is made from the schema, not from this one
+      }
+      return;
+    }
+    if (!described) {
+      schema = root->describe();
+      described = true;
+    }
+    // The column keeps its fields (the next batch of the thread clones them).
+    if (export_inferred && !exported()) export_column(*root, &array);
+  }
+
+ private:
+  void drop() {
+    if (array.release != nullptr) array.release(&array);
+    array.release = nullptr;
+  }
 };
+
+// Settles the pieces [from, end) of a thread that has just read them. When
+// we infer the schema, the next batch of the thread clones the fields of its
+// last one: the columns of the others, all exported, can go (here, on the
+// thread, rather than all at the end).
+void settle(std::vector<piece>& pieces, size_t from, const field* given) {
+  for (size_t k = from; k < pieces.size(); k++) pieces[k].settle(given, true);
+  if (given == nullptr) {
+    for (size_t k = from > 0 ? from - 1 : 0; k + 1 < pieces.size(); k++) pieces[k].root.reset();
+  }
+}
 
 class ndjson_parser {
  public:
@@ -538,6 +706,51 @@ class ndjson_parser {
     }
     if (stream.truncated_bytes() != 0) return row_error("truncated JSON record");
     if (root_->length > 0) pieces->push_back(piece{batch_start, std::move(root_)});
+    return status{};
+  }
+
+  // Reads the records of block number index (of an ndjson_blocks) into
+  // batches of about block_size bytes. Errors name the block, and the row in
+  // the block.
+  status read_block(simdjson::padded_string_view json, size_t index, std::vector<piece>* pieces) {
+    // simdjson reads a window of block_size bytes at a time (its buffers
+    // stay small, in the cache), which must hold a whole record: if reading
+    // fails, maybe for a larger record, we read again with the whole block as
+    // the window, for the true error.
+    const size_t mark = pieces->size();
+    const size_t small = window(options_.block_size);
+    status s = read_block(json, index, pieces, small);
+    if (!s.ok() && json.size() > small) {
+      pieces->erase(pieces->begin() + static_cast<std::ptrdiff_t>(mark), pieces->end());
+      s = read_block(json, index, pieces, window(json.size()));
+    }
+    return s;
+  }
+
+  status read_block(simdjson::padded_string_view json, size_t index, std::vector<piece>* pieces,
+                    size_t batch) {
+    block_ = index;
+    row_ = 0;
+    sj::document_stream stream;
+    if (auto e = parser_.iterate_many(json.data(), json.size(), batch).get(stream)) {
+      return row_error(simdjson::error_message(e));
+    }
+    // Each block starts afresh, so that the result does not depend on which
+    // thread reads which block.
+    new_root(nullptr);
+    size_t batch_start = 0;
+    size_t sub = 0;
+    for (auto it = stream.begin(); it != stream.end(); ++it) {
+      const size_t position = it.current_index();
+      if (root_->length > 0 && position - batch_start >= options_.block_size) {
+        pieces->push_back(piece{index, std::move(root_), sub++});
+        new_root(pieces->back().root.get());
+        batch_start = position;
+      }
+      if (!parse_record(*it)) return error_status();
+    }
+    if (stream.truncated_bytes() != 0) return row_error("truncated JSON record");
+    if (root_->length > 0) pieces->push_back(piece{index, std::move(root_), sub});
     return status{};
   }
 
@@ -592,8 +805,14 @@ class ndjson_parser {
     return false;
   }
 
+  // Where an error is: the row, after the block if we read blocks.
+  std::string where() const {
+    std::string row = "row " + std::to_string(row_);
+    return block_ == no_block ? row : "block " + std::to_string(block_) + ", " + row;
+  }
+
   status row_error(const char* message) {
-    return status{std::string(message) + " (row " + std::to_string(row_) + ")"};
+    return status{std::string(message) + " (" + where() + ")"};
   }
 
   status error_status() {
@@ -602,7 +821,7 @@ class ndjson_parser {
     for (const column* c = error_column_; c != nullptr && c->parent != nullptr; c = c->parent) {
       path = (c->parent->t == type::list ? "/[]" : "/" + c->name) + path;
     }
-    return status{error_ + " (row " + std::to_string(row_) + ", field " +
+    return status{error_ + " (" + where() + ", field " +
                   (path.empty() ? "/" : path) + ")"};
   }
 
@@ -905,6 +1124,8 @@ class ndjson_parser {
   sj::parser parser_;
   std::unique_ptr<column> root_;
   int64_t row_{0};
+  static constexpr size_t no_block = ~size_t(0);
+  size_t block_{no_block};
   std::string error_;
   const column* error_column_{nullptr};
 };
@@ -1105,13 +1326,18 @@ bool read_blocks(const field* schema, const char* json, size_t size, bool padded
         const size_t end = snap(json, size, claim + block);
         if (begin == end) continue;
         bool ok;
+        const size_t mark = results[t].size();
         if (!padded && end + simdjson::SIMDJSON_PADDING > size) {
           simdjson::padded_string last(json + begin, end - begin);
           ok = parser.read_slice(last.data(), last.size(), begin, &results[t]);
         } else {
           ok = parser.read_slice(json + begin, end - begin, begin, &results[t]);
         }
-        if (!ok) failed = true;
+        if (!ok) {
+          failed = true;
+        } else {
+          settle(results[t], mark, schema);
+        }
       }
     } catch (const std::bad_alloc&) {
       failed = true;
@@ -1126,6 +1352,68 @@ bool read_blocks(const field* schema, const char* json, size_t size, bool padded
   std::sort(pieces->begin(), pieces->end(),
             [](const piece& a, const piece& b) { return a.start < b.start; });
   return true;
+}
+
+status finish_batches(const field* schema, std::vector<piece>& pieces,
+                      std::vector<ArrowArray>* batches, field* inferred,
+                      const ndjson_options& options);
+
+// Reads the blocks with threads, into pieces in the order of the blocks. The
+// error is that of the first block that fails: the blocks before it, taken
+// before it, are all read.
+status read_source(const field* schema, const ndjson_blocks& blocks,
+                   const ndjson_options& options, std::vector<piece>* pieces) {
+  if (schema != nullptr && schema->type != type::struct_) {
+    return status{"the schema must be a struct"};
+  }
+  if (blocks.count == 0) return status{};
+  if (!blocks.get) return status{"the blocks have no get function"};
+  const size_t n_threads = std::min(std::max<size_t>(options.threads, 1), blocks.count);
+  (void)simdjson::get_active_implementation();  // select the implementation once
+  std::atomic<size_t> next{0};
+  std::atomic<bool> failed{false};
+  std::mutex mutex;
+  size_t error_block = blocks.count;
+  status error;
+  std::vector<std::vector<piece>> results(n_threads);
+  auto work = [&](size_t t) {
+    size_t i = blocks.count;
+    status s;
+    try {
+      ndjson_parser parser(schema, options);
+      while (!failed.load(std::memory_order_relaxed)) {
+        i = next.fetch_add(1, std::memory_order_relaxed);
+        if (i >= blocks.count) return;
+        simdjson::padded_string_view block;
+        s = blocks.get(t, i, &block);
+        const size_t mark = results[t].size();
+        if (s.ok()) s = parser.read_block(block, i, &results[t]);
+        if (!s.ok()) break;
+        settle(results[t], mark, schema);
+      }
+    } catch (const std::bad_alloc&) {
+      s = status{"out of memory"};
+    } catch (const std::exception& e) {
+      s = status{e.what()};
+    }
+    if (s.ok()) return;
+    failed = true;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (i <= error_block) {
+      error_block = i;
+      error = std::move(s);
+    }
+  };
+  // One index per thread: if a thread cannot be started, another does its part.
+  parallel_for(n_threads, n_threads, work);
+  if (failed) return error;
+  for (auto& r : results) {
+    for (piece& p : r) pieces->push_back(std::move(p));
+  }
+  std::sort(pieces->begin(), pieces->end(), [](const piece& a, const piece& b) {
+    return a.start != b.start ? a.start < b.start : a.sub < b.sub;
+  });
+  return status{};
 }
 
 // Reads the input json[0, size) into batches; with a null schema, we infer it
@@ -1153,34 +1441,72 @@ status read_batches(const field* schema, const char* json, size_t size, bool pad
     }
     if (!s.ok()) return s;
   }
-  // The batches are independent: we finish them with all the threads.
+  return finish_batches(schema, pieces, batches, inferred, options);
+}
+
+// Makes batches out of the pieces, in order; with a null schema, we infer it
+// into *inferred.
+status finish_batches(const field* schema, std::vector<piece>& pieces,
+                      std::vector<ArrowArray>* batches, field* inferred,
+                      const ndjson_options& options) {
+  // The batches are independent: we finish them with all the threads. The
+  // threads that read them may have settled them already.
   const size_t threads = std::max<size_t>(options.threads, 1);
+  field table;
   if (schema == nullptr) {
-    std::vector<field> fields(pieces.size());
-    parallel_for(pieces.size(), threads, [&](size_t i) { fields[i] = pieces[i].root->describe(); });
-    field table = make_schema({});
-    for (const field& f : fields) {
-      status s = merge(table, f, "");
-      if (!s.ok()) return s;
+    if (!std::all_of(pieces.begin(), pieces.end(), [](const piece& p) { return p.described; })) {
+      parallel_for(pieces.size(), threads, [&](size_t i) { pieces[i].settle(nullptr, false); });
     }
-    parallel_for(pieces.size(), threads, [&](size_t i) { conform(*pieces[i].root, table); });
-    *inferred = std::move(table);
+    table = make_schema({});
+    std::vector<const std::string*> trail;
+    const field* last = nullptr;
+    for (const piece& p : pieces) {
+      // Usually a batch has the schema of the one before it: nothing new.
+      if (last != nullptr && same_field(p.schema, *last)) continue;
+      status s = merge(table, p.schema, trail);
+      if (!s.ok()) return s;
+      last = &p.schema;
+    }
+  }
+  // What is left to do: export, or bring an exported batch to the table's
+  // schema (usually nothing, when the threads exported the batches).
+  std::vector<uint8_t> todo(pieces.size());
+  bool any = false;
+  for (size_t i = 0; i < pieces.size(); i++) {
+    const piece& p = pieces[i];
+    todo[i] = !p.exported() || (schema == nullptr && !same_field(p.schema, table));
+    any = any || todo[i];
+  }
+  if (any) {
+    parallel_for(pieces.size(), threads, [&](size_t i) {
+      if (!todo[i]) return;
+      piece& p = pieces[i];
+      if (p.exported()) {
+        conform_array(&p.array, p.schema, table);
+      } else {
+        if (schema == nullptr) conform(*p.root, table);
+        export_column(*p.root, &p.array);
+      }
+    });
   }
   const size_t first = batches->size();
   batches->resize(first + pieces.size());
-  for (size_t i = first; i < batches->size(); i++) (*batches)[i].release = nullptr;
-  parallel_for(pieces.size(), threads,
-               [&](size_t i) { export_column(*pieces[i].root, &(*batches)[first + i]); });
+  for (size_t i = 0; i < pieces.size(); i++) {
+    (*batches)[first + i] = pieces[i].array;
+    pieces[i].array.release = nullptr;
+  }
+  if (schema == nullptr) *inferred = std::move(table);
   return status{};
 }
 
-status read_guarded(const field* schema, const char* json, size_t size, bool padded,
-                    std::vector<ArrowArray>* batches, field* inferred,
-                    const ndjson_options& options) {
+// Calls read (which fills batches) and catches its exceptions; on error, we
+// release the new batches.
+template <typename Read>
+status guarded(std::vector<ArrowArray>* batches, Read read) {
   const size_t first = batches->size();
   status s;
   try {
-    s = read_batches(schema, json, size, padded, batches, inferred, options);
+    s = read();
   } catch (const std::bad_alloc&) {
     s = status{"out of memory"};
   } catch (const std::exception& e) {
@@ -1196,7 +1522,36 @@ status read_guarded(const field* schema, const char* json, size_t size, bool pad
   return s;
 }
 
+status read_guarded(const field* schema, const char* json, size_t size, bool padded,
+                    std::vector<ArrowArray>* batches, field* inferred,
+                    const ndjson_options& options) {
+  return guarded(batches, [&] {
+    return read_batches(schema, json, size, padded, batches, inferred, options);
+  });
+}
+
+status read_blocks_guarded(const field* schema, const ndjson_blocks& blocks,
+                           std::vector<ArrowArray>* batches, field* inferred,
+                           const ndjson_options& options) {
+  return guarded(batches, [&] {
+    std::vector<piece> pieces;
+    status s = read_source(schema, blocks, options, &pieces);
+    if (!s.ok()) return s;
+    return finish_batches(schema, pieces, batches, inferred, options);
+  });
+}
+
 }  // namespace
+
+status read_ndjson(const field& schema, const ndjson_blocks& blocks,
+                   std::vector<ArrowArray>* batches, const ndjson_options& options) {
+  return read_blocks_guarded(&schema, blocks, batches, nullptr, options);
+}
+
+status read_ndjson(const ndjson_blocks& blocks, field* schema, std::vector<ArrowArray>* batches,
+                   const ndjson_options& options) {
+  return read_blocks_guarded(nullptr, blocks, batches, schema, options);
+}
 
 status read_ndjson(const field& schema, simdjson::padded_string_view json,
                    std::vector<ArrowArray>* batches, const ndjson_options& options) {
